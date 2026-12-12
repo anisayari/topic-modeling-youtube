@@ -4,6 +4,14 @@
 
 A Flask application to extract YouTube comments and perform topic modeling analysis.
 
+## Offline verification
+
+Run `python -m unittest -v test_exports` with the dependencies installed.
+The tests write to a temporary directory and simulate YouTube responses.
+Refreshing a video replaces its previous count. Exports are written beside
+the previous file and renamed only after the new JSON is complete.
+Run this local application on loopback and keep comment exports private.
+
 ## Features
 
 ### 1. Comment Extraction

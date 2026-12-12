@@ -2,6 +2,8 @@ import os
 import json
 import argparse
 import threading
+import tempfile
+from pathlib import Path
 import uuid
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,7 +19,7 @@ MAX_WORKERS = (os.cpu_count() or 4) * 2  # Allow up to 2x CPU count
 COOKIES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cookies.txt')
 
 app = Flask(__name__)
-app.config['OUTPUT_DIR'] = 'data'
+app.config['OUTPUT_DIR'] = str(Path(__file__).resolve().parent / 'data')
 
 # Créer le dossier data s'il n'existe pas
 os.makedirs(app.config['OUTPUT_DIR'], exist_ok=True)
@@ -199,8 +201,10 @@ def system_info():
 @app.route('/api/channel-info', methods=['POST'])
 def get_channel_info():
     """Endpoint pour récupérer les infos de la chaîne."""
-    data = request.json
-    channel_input = data.get('channel', '')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('channel'), str):
+        return jsonify({'error': 'Expected a channel name'}), 400
+    channel_input = data['channel'].strip()
 
     if not channel_input:
         return jsonify({'error': 'Veuillez fournir un nom ou ID de chaîne'}), 400
@@ -219,6 +223,33 @@ def get_channel_info():
         return jsonify({'error': str(e)}), 500
 
 
+def write_json_atomic(filepath, data):
+    """Replace a complete JSON file without truncating the last good export."""
+    path = Path(filepath)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=path.parent, suffix='.tmp', delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def output_child(name):
+    """Resolve a single file or channel below the configured output folder."""
+    root = Path(app.config['OUTPUT_DIR']).resolve()
+    child = root / name
+    if not name or Path(name).name != name or child.is_symlink() or child.resolve().parent != root:
+        raise ValueError('Invalid export name')
+    return child
+
+
 def save_progress(filepath, data, lock):
     """Save current progress to JSON file (thread-safe)."""
     with lock:
@@ -227,8 +258,7 @@ def save_progress(filepath, data, lock):
         data['total_videos'] = len(data['videos'])
         data['videos_completed'] = len(data['videos'])
         data['last_updated'] = datetime.now().isoformat()
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        write_json_atomic(filepath, data)
 
 
 def update_extraction_state(**kwargs):
@@ -257,10 +287,11 @@ def save_video_json(videos_dir, video_data, lock):
     video_id = video_data.get('video_id')
     if not video_id:
         return
+    if not isinstance(video_id, str) or not all(c.isalnum() or c in '-_' for c in video_id):
+        raise ValueError('Invalid video identifier')
     filepath = os.path.join(videos_dir, f"{video_id}.json")
     with lock:
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(video_data, f, ensure_ascii=False, indent=2)
+        write_json_atomic(filepath, video_data)
 
 
 def save_channel_info(channel_dir, channel_info, videos_stats, lock):
@@ -272,8 +303,7 @@ def save_channel_info(channel_dir, channel_info, videos_stats, lock):
         info['total_videos'] = videos_stats.get('total_videos', 0)
         info['videos_extracted'] = videos_stats.get('videos_extracted', 0)
         info['total_comments'] = videos_stats.get('total_comments', 0)
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(info, f, ensure_ascii=False, indent=2)
+        write_json_atomic(filepath, info)
 
 
 def do_extraction(channel_input, limit=None, skip_existing=False, workers=None):
@@ -302,9 +332,11 @@ def do_extraction(channel_input, limit=None, skip_existing=False, workers=None):
             folder_name = "".join(c for c in channel_name if c.isalnum() or c in (' ', '-', '_', '@')).strip()
 
         # Create folder structure
-        channel_dir = os.path.join(app.config['OUTPUT_DIR'], folder_name)
-        videos_dir = os.path.join(channel_dir, 'videos')
-        os.makedirs(videos_dir, exist_ok=True)
+        channel_dir = output_child(folder_name)
+        videos_dir = channel_dir / 'videos'
+        if videos_dir.is_symlink():
+            raise ValueError('Invalid videos directory')
+        videos_dir.mkdir(parents=True, exist_ok=True)
 
         update_extraction_state(filename=folder_name)
 
@@ -339,16 +371,17 @@ def do_extraction(channel_input, limit=None, skip_existing=False, workers=None):
         file_lock = threading.Lock()
 
         # Calculate existing comments count
-        existing_comments = 0
+        counts_by_video = {}
         for vid_file in os.listdir(videos_dir) if os.path.exists(videos_dir) else []:
             if vid_file.endswith('.json'):
                 try:
                     with open(os.path.join(videos_dir, vid_file), 'r') as f:
                         vid_data = json.load(f)
-                        existing_comments += vid_data.get('comment_count', 0)
+                        counts_by_video[Path(vid_file).stem] = int(vid_data.get('comment_count', 0))
                 except Exception:
                     pass
 
+        existing_comments = sum(counts_by_video.values())
         update_extraction_state(
             videos_total=len(videos),
             videos_completed=0,
@@ -410,10 +443,14 @@ def do_extraction(channel_input, limit=None, skip_existing=False, workers=None):
                 successful_videos += 1
 
                 # Update stats
-                total_comments += result.get('comment_count', 0)
+                video_id = result['video_id']
+                count = result.get('comment_count', 0)
+                total_comments += count - counts_by_video.get(video_id, 0)
+                counts_by_video[video_id] = count
+                already_downloaded.add(video_id)
                 videos_stats = {
                     'total_videos': total_available,
-                    'videos_extracted': existing_count + successful_videos,
+                    'videos_extracted': len(already_downloaded),
                     'total_comments': total_comments
                 }
                 save_channel_info(channel_dir, channel_info, videos_stats, file_lock)
@@ -427,7 +464,7 @@ def do_extraction(channel_input, limit=None, skip_existing=False, workers=None):
 
         # Final stats
         was_stopped = extraction_state['stop_requested']
-        final_video_count = existing_count + successful_videos
+        final_video_count = len(already_downloaded)
 
         if rate_limit_hit:
             print(f"\n⚠️  Extraction stopped due to rate limiting!")
@@ -494,14 +531,23 @@ queue_thread.start()
 @app.route('/api/scrape-comments', methods=['POST'])
 def scrape_comments():
     """Endpoint to queue channel extraction(s). Supports multiple channels separated by commas."""
-    data = request.json
-    channel_input = data.get('channel', '')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('channel'), str):
+        return jsonify({'error': 'Expected a channel name'}), 400
+    channel_input = data['channel'].strip()
     limit = data.get('limit')
     skip_existing = data.get('skip_existing', False)
     workers = data.get('workers', DEFAULT_WORKERS)
 
     if not channel_input:
         return jsonify({'error': 'Please provide a channel name or ID'}), 400
+
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+        return jsonify({'error': f'Workers must be between 1 and {MAX_WORKERS}'}), 400
+    if limit is not None and (type(limit) is not int or limit < 0):
+        return jsonify({'error': 'Limit must be a non-negative integer'}), 400
+    if not isinstance(skip_existing, bool):
+        return jsonify({'error': 'skip_existing must be boolean'}), 400
 
     # Parse multiple channels (comma-separated)
     channels = [ch.strip() for ch in channel_input.split(',') if ch.strip()]
@@ -570,8 +616,11 @@ def clear_queue():
 @app.route('/api/download/<filename>')
 def download_file(filename):
     """Télécharger le fichier JSON généré."""
-    filepath = os.path.join(app.config['OUTPUT_DIR'], filename)
-    if os.path.exists(filepath):
+    try:
+        filepath = output_child(filename)
+    except ValueError:
+        return jsonify({'error': 'Fichier non trouvé'}), 404
+    if filepath.suffix == '.json' and filepath.is_file():
         return send_file(filepath, as_attachment=True)
     return jsonify({'error': 'Fichier non trouvé'}), 404
 
@@ -688,11 +737,14 @@ def list_files_with_stats():
 @app.route('/api/file-detail/<folder>')
 def get_file_detail(folder):
     """Get detailed content for a channel folder (new structure)."""
-    channel_dir = os.path.join(app.config['OUTPUT_DIR'], folder)
+    try:
+        channel_dir = output_child(folder)
+    except ValueError:
+        return jsonify({'error': 'Channel folder not found'}), 404
     info_path = os.path.join(channel_dir, 'info.json')
     videos_dir = os.path.join(channel_dir, 'videos')
 
-    if not os.path.exists(channel_dir):
+    if not channel_dir.is_dir() or Path(info_path).is_symlink() or Path(videos_dir).is_symlink():
         return jsonify({'error': 'Channel folder not found'}), 404
 
     try:
@@ -707,7 +759,7 @@ def get_file_detail(folder):
         total_comments = 0
         if os.path.exists(videos_dir):
             for video_file in os.listdir(videos_dir):
-                if video_file.endswith('.json'):
+                if video_file.endswith('.json') and not (Path(videos_dir) / video_file).is_symlink():
                     video_path = os.path.join(videos_dir, video_file)
                     try:
                         with open(video_path, 'r', encoding='utf-8') as f:
@@ -740,4 +792,4 @@ if __name__ == '__main__':
     parser.add_argument('--host', type=str, default='127.0.0.1', help='Host to run the server on (default: 127.0.0.1)')
     args = parser.parse_args()
 
-    app.run(debug=True, host=args.host, port=args.port)
+    app.run(host=args.host, port=args.port)
