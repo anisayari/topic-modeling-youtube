@@ -14,5 +14,5 @@ yt-dlp>=2024.1.0
 # Reduction dimensionnelle (a installer plus tard)
 # umap-learn>=0.5.0
 
-# Visualisation (Plotly est charge via CDN cote client)
-# plotly>=5.18.0
+# Serve charts locally without a CDN
+plotly>=5.18.0,<8

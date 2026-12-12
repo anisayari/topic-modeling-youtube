@@ -6,11 +6,30 @@ A Flask application to extract YouTube comments and perform topic modeling analy
 
 ## Offline verification
 
-Run `python -m unittest -v test_exports` with the dependencies installed.
+Run `python -m unittest -v test_exports test_resume` with Flask installed.
+Use `node --test dashboard.test.cjs` with Node 20 or later for the dashboard checks.
 The tests write to a temporary directory and simulate YouTube responses.
 Refreshing a video replaces its previous count. Exports are written beside
 the previous file and renamed only after the new JSON is complete.
 Run this local application on loopback and keep comment exports private.
+
+## Resuming and reviewing exports
+
+The per-video JSON files are the source of truth. The summary and the resume
+option count complete files using the actual comment lists, even after an
+interrupted write to `info.json`. A malformed file is marked incomplete and
+can be retried. Duplicate video IDs are processed once before applying the
+limit. A missing comment list fails the refresh and preserves earlier data.
+An explicit empty list is accepted unless the response reports a positive count.
+
+Stop prevents scheduling more videos for the current channel. Calls already
+in progress may finish and save their results. Other queued channels remain
+queued. Progress distinguishes stopped and failed jobs from complete ones.
+
+The dashboard uses locally installed Plotly and requests only video titles,
+identifiers, counts and UTC date aggregates. It never needs comment text or
+author identifiers to draw the charts. The full detail API and the files on
+disk still contain private information. Keep the application on loopback.
 
 ## Features
 
@@ -161,7 +180,8 @@ youtube-comments-scraper/
 | `/api/clear-queue` | POST | Clear completed queue items |
 | `/api/system-info` | GET | Get CPU/worker info |
 | `/api/files-stats` | GET | List channels with statistics |
-| `/api/file-detail/<folder>` | GET | Get channel details |
+| `/api/file-detail/<folder>` | GET | Get full channel details |
+| `/api/file-detail/<folder>?summary=1` | GET | Chart aggregates without comment bodies |
 
 ## Tech Stack
 
